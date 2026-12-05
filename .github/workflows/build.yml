@@ -45,7 +45,7 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Verify Build Environment
+      - name: Verify Environment
         shell: bash
         run: |
           set -euo pipefail
@@ -79,11 +79,12 @@ jobs:
           echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
 
           if [[ -z "$ASSET_URL" ]]; then
-            echo "::error::URL ZIP tidak ditemukan dalam payload"
+            echo "::error::URL ZIP tidak ditemukan"
             exit 1
           fi
 
           mkdir -p project
+
           DOWNLOADED=false
 
           if curl -fL --retry 3 \
@@ -95,7 +96,7 @@ jobs:
 
           if [[ "$DOWNLOADED" != "true" ]]; then
             if [[ -z "$TAG" ]]; then
-              echo "::error::Download ZIP gagal dan tag release kosong"
+              echo "::error::Download gagal dan tag release kosong"
               exit 1
             fi
 
@@ -108,10 +109,10 @@ jobs:
           unzip -tq project.zip
           unzip -q project.zip -d project
 
-          echo "=== ROOT HASIL EKSTRAKSI ==="
-          find project -maxdepth 3 -type f -name pubspec.yaml -print
+          echo "=== PUBSPEC TERDETEKSI ==="
+          find project -type f -name pubspec.yaml -print
 
-          echo "=== MENCARI ENTRY POINT FLUTTER ==="
+          echo "=== MENCARI ROOT FLUTTER ==="
 
           mapfile -d '' MAIN_FILES < <(
             find project -type f -path '*/lib/main.dart' -print0
@@ -130,18 +131,22 @@ jobs:
           done
 
           if [[ -z "$PROJECT_ROOT" ]]; then
-            echo "::error::Root Flutter tidak ditemukan"
-            echo "=== PUBSPEC YANG TERSEDIA ==="
+            echo "::error::Root project Flutter tidak ditemukan"
+
+            echo "=== PUBSPEC ==="
             find project -type f -name pubspec.yaml -print
-            echo "=== MAIN DART YANG TERSEDIA ==="
+
+            echo "=== MAIN DART ==="
             find project -type f -name main.dart -print
+
             exit 1
           fi
 
           echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
 
-          echo "=== PROJECT TERDETEKSI ==="
+          echo "=== ROOT PROJECT ==="
           echo "$PROJECT_ROOT"
+
           ls -la "$PROJECT_ROOT"
           ls -la "$PROJECT_ROOT/lib"
 
@@ -164,14 +169,15 @@ jobs:
 
           test -f pubspec.yaml
           test -f lib/main.dart
-          test -d android/app
+          test -f android/app/build.gradle.kts -o -f android/app/build.gradle
 
           echo "=== PUBSPEC ==="
           sed -n '1,100p' pubspec.yaml
 
-          echo "=== FLUTTER SDK ==="
-          flutter --version
-          dart --version
+          echo "=== ANDROID GRADLE ==="
+          find android -maxdepth 4 \
+            \( -name "*.gradle" -o -name "*.gradle.kts" -o -name "gradle-wrapper.properties" \) \
+            -print
 
       - name: Resolve Dependencies
         shell: bash
@@ -183,6 +189,39 @@ jobs:
           flutter config --no-analytics
 
           flutter pub get
+
+      - name: Upgrade Gradle Wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WRAPPER="$PROJECT_ROOT/android/gradle/wrapper/gradle-wrapper.properties"
+
+          if [[ ! -f "$WRAPPER" ]]; then
+            echo "::error::Gradle wrapper tidak ditemukan"
+            exit 1
+          fi
+
+          echo "=== GRADLE SEBELUM UPDATE ==="
+          cat "$WRAPPER"
+
+          sed -i -E \
+            's#gradle-[0-9][^/]*-(all|bin)\.zip#gradle-9.3.1-bin.zip#' \
+            "$WRAPPER"
+
+          if ! grep -q 'gradle-9.3.1-bin.zip' "$WRAPPER"; then
+            echo "::error::Gagal mengubah Gradle Wrapper"
+            exit 1
+          fi
+
+          echo "=== GRADLE SETELAH UPDATE ==="
+          cat "$WRAPPER"
+
+          cd "$PROJECT_ROOT/android"
+
+          chmod +x gradlew
+
+          ./gradlew --version
 
       - name: Build APK
         shell: bash
@@ -224,17 +263,20 @@ jobs:
           fi
 
           if [[ -z "$APK_PATH" || ! -f "$APK_PATH" ]]; then
-            echo "::error::APK hasil build tidak ditemukan"
-            find "$PROJECT_ROOT/build" -type f -name "*.apk" -print || true
+            echo "::error::APK tidak ditemukan"
+
+            find "$PROJECT_ROOT/build" \
+              -type f -name "*.apk" -print || true
+
             exit 1
           fi
 
           echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
 
-          echo "=== APK BERHASIL DITEMUKAN ==="
+          echo "=== APK DITEMUKAN ==="
           ls -lh "$APK_PATH"
 
-      - name: Upload Artifact
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ github.event.inputs.jobId }}
@@ -242,3 +284,23 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+
+      - name: Build Diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          echo "=== BUILD DIAGNOSTICS ==="
+
+          if [[ -n "${PROJECT_ROOT:-}" ]]; then
+            echo "Project root: $PROJECT_ROOT"
+
+            if [[ -f "$PROJECT_ROOT/android/gradle/wrapper/gradle-wrapper.properties" ]]; then
+              cat "$PROJECT_ROOT/android/gradle/wrapper/gradle-wrapper.properties"
+            fi
+          fi
+
+          echo "=== FLUTTER ==="
+          flutter --version || true
+
+          echo "=== DART ==="
+          dart --version || true
